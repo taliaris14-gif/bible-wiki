@@ -102,6 +102,7 @@ async function route() {
   if (view === 'thoughts') { setTab('thoughts'); return renderThoughts(); }
   if (view === 'questions') { setTab('questions'); return renderQuestions(); }
   if (view === 'themes') { setTab('themes'); return renderThemes(); }
+  if (view === 'well') { setTab('today'); return renderWell(); }
   if (view === 'theme') { setTab('themes'); return renderTheme(decodeURIComponent(arg || '')); }
   const id = view === 'note' && isDateId(arg) ? arg : todayId();
   setTab(id === todayId() ? 'today' : 'notes');
@@ -128,30 +129,40 @@ async function renderNote(id, opts = {}) {
   let next = keys.find(k => k > id);
   if (!next && id < today) next = today;
 
+  // Notebook number: this note's place among all your Sundays.
+  const no = keys.filter(k => k < id).length + 1;
+  const weekday = parseId(id).toLocaleDateString('en-US', { weekday: 'short' });
+
   app.innerHTML = `
-    <header class="note-head">
+    <div class="meta-strip">
       <a class="nav-arrow" ${prev ? `href="#/note/${prev}"` : 'aria-disabled="true"'} aria-label="Previous note">&#8249;</a>
-      <div class="mid">
-        <div class="eyebrow">${id === today ? 'Today' : '&nbsp;'}</div>
-        <h1>${esc(fmtLong(id))}</h1>
+      <div class="cells">
+        <span>No. ${no}</span><span>${weekday}</span>
+        ${id === today ? '<span class="today-tag">Today</span>' : ''}
+        <h1>${esc(fmtShort(id))}</h1>
       </div>
       <a class="nav-arrow" ${next ? `href="#/note/${next}"` : 'aria-disabled="true"'} aria-label="Next note">&#8250;</a>
+    </div>
+    <header class="note-top">
+      <a class="well-mini" href="#/well" id="well-mini" aria-label="Open your well"></a>
+      <div class="tfields">
+        <label class="sr-only" for="title">Sermon title</label>
+        <input id="title" class="title-in" placeholder="Sermon title" autocomplete="off" autocapitalize="words" enterkeyhint="next">
+        <label class="sr-only" for="speaker">Speaker or pastor</label>
+        <input id="speaker" class="speaker-in" placeholder="Speaker / pastor" autocomplete="off" autocapitalize="words" enterkeyhint="next">
+      </div>
     </header>
     ${id === today && !isSunday ? '<div id="home" class="home"></div>' : ''}
-    <div class="fields">
-      <label class="field"><span>Sermon title</span>
-        <input id="title" autocomplete="off" autocapitalize="words" enterkeyhint="next"></label>
-      <label class="field"><span>Speaker / Pastor</span>
-        <input id="speaker" autocomplete="off" autocapitalize="words" enterkeyhint="next"></label>
-    </div>
-    <textarea id="body" class="notes" placeholder="Sermon notes…" autocapitalize="sentences"></textarea>
+    <div class="hl-head"><span class="hl pink">sermon notes</span></div>
+    <textarea id="body" class="notes" placeholder="Type your notes here…" autocapitalize="sentences"></textarea>
     <div id="view" class="notes view" hidden></div>
     <p class="status" id="status" aria-live="polite"></p>
-    <div id="verse-row" class="verse-row"></div>
-    <div id="theme-row" class="verse-row"></div>
+    <div id="sorted" class="sorted"></div>
+    <div id="verse-row" hidden></div>
+    <div id="theme-row" class="theme-row"></div>
 
     <section class="reflection" id="reflection">
-      <h2>Weekly reflection</h2>
+      <h2>weekly reflection</h2>
       <p class="prompt">Did anything from Sunday show up in your week?</p>
       <div id="reflections"></div>
       <button class="btn" id="add-ref" type="button">+ Add a reflection</button>
@@ -159,6 +170,7 @@ async function renderNote(id, opts = {}) {
     ${id === today && isSunday ? '<div id="home" class="home bottom"></div>' : ''}
   `;
   if (id === today) drawHome(app.querySelector('#home'), today);
+  drawMiniWell(app.querySelector('#well-mini'));
 
   const $title = app.querySelector('#title');
   const $speaker = app.querySelector('#speaker');
@@ -255,6 +267,7 @@ async function renderNote(id, opts = {}) {
     refs.forEach(r => { r.ignored = ignored.has(r.key); });
     drawVerseRow();
     drawThemeRow();
+    drawSorted();
     checkMaybes();
     if (!$body.value.trim()) { $view.hidden = true; $body.hidden = false; return; }
     $view.innerHTML = renderView($body.value, refs, linesOf($body.value));
@@ -290,14 +303,27 @@ async function renderNote(id, opts = {}) {
     }).join('');
     $row.innerHTML = chips ? `<div class="sh-label">Verses in this note</div>${chips}` : '';
   }
+  // Your thoughts and questions from this note, sorted into their own boxes.
+  const $sorted = app.querySelector('#sorted');
+  function drawSorted() {
+    const lines = linesOf($body.value).filter(l => l.text.trim());
+    const thoughts = lines.filter(l => l.thought && !l.question);
+    const qs = lines.filter(l => l.question);
+    if (!thoughts.length && !qs.length) { $sorted.innerHTML = ''; return; }
+    const list = (ls, none) => ls.length ? `<ul>${ls.map(l => `<li>${esc(l.text.trim())}</li>`).join('')}</ul>` : `<p class="none">${none}</p>`;
+    $sorted.innerHTML = `
+      <div class="obox"><div class="bt">MY THOUGHTS</div>${list(thoughts, 'None yet')}</div>
+      <div class="obox q"><a class="bt" href="#/questions">QUESTIONS <span>&#8250;</span></a>${list(qs, 'None yet')}</div>`;
+  }
+
   // Themes for this note: suggested from your words, plus any you add, minus any you remove.
   const $themeRow = app.querySelector('#theme-row');
   const current = () => ({ title: $title.value, body: $body.value, themes: note.themes, noThemes: note.noThemes });
   async function drawThemeRow() {
     const themes = await getThemes();
     const list = noteThemes(current(), themes);
-    $themeRow.innerHTML = `<div class="sh-label">Themes</div>`
-      + list.map(t => `<a class="chip theme" href="#/theme/${encodeURIComponent(t.id)}">${esc(t.name)}</a>`).join('')
+    $themeRow.innerHTML = `<div class="sh-label">themes</div>`
+      + list.map((t, i) => `<a class="chip theme c${i % 5}" href="#/theme/${encodeURIComponent(t.id)}">${esc(t.name)}</a>`).join('')
       + `<button type="button" class="chip ghost" data-themes>${list.length ? 'Edit' : '+ Add a theme'}</button>`;
   }
   $themeRow.addEventListener('click', e => { if (e.target.closest('[data-themes]')) openThemePicker(); });
@@ -439,57 +465,118 @@ async function drawHome(el, today) {
   if (ago4) parts.push(flash('What you wrote 4 Sundays ago', ago4));
   if (lastYear) parts.push(flash('This week last year', lastYear));
 
-  // The well: a small drop for each Sunday with notes, a bigger drop for each
-  // reflection or answered question.
-  const small = withText.length;
-  const big = refls.filter(r => r.text.trim()).length + answers.filter(a => a.status === 'answered').length;
-  parts.push(wellHtml(small, big));
-
   el.innerHTML = parts.join('');
 }
 
-function wellHtml(small, big) {
-  const points = small + big * 3;
-  const level = Math.min(1, points / 120);          // how full the well is
-  const top = 52, bottom = 84, waterY = bottom - 4 - level * (bottom - top - 6);
-  // Drops sit in the water at fixed, quiet positions.
-  let seed = 7;
-  const rnd = () => (seed = (seed * 9301 + 49297) % 233280) / 233280;
+/* ---------- the well ---------- */
+
+// Every drop in the well: a small one for each Sunday with notes, a bigger one
+// for each reflection or answered question. Oldest first.
+async function wellDrops() {
+  const [notes, refls, answers] = await Promise.all([db.all('notes'), db.all('reflections'), db.all('answers')]);
   const drops = [];
-  const shown = Math.min(small + big, 70);
-  for (let i = 0; i < shown; i++) {
-    const isBig = i < Math.min(big, 70);
-    const r = isBig ? 2.6 : 1.5;
-    const x = 34 + rnd() * 52, y = waterY + 3 + rnd() * Math.max(2, bottom - waterY - 7);
-    drops.push(`<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${r}" class="${isBig ? 'd-big' : 'd-small'}"/>`);
-  }
-  return `<div class="well" aria-label="Your well: ${small} Sundays, ${big} reflections and answered questions">
-    <svg viewBox="0 0 120 92" width="120" height="92" aria-hidden="true">
-      <defs><clipPath id="wellIn"><path d="M30 ${top} H90 V${bottom - 6} Q90 ${bottom} 84 ${bottom} H36 Q30 ${bottom} 30 ${bottom - 6} Z"/></clipPath></defs>
-      <!-- roof, posts, rope and bucket -->
-      <path d="M18 22 L60 6 L102 22" class="w-roof"/>
-      <line x1="26" y1="19" x2="26" y2="46" class="w-post"/><line x1="94" y1="19" x2="94" y2="46" class="w-post"/>
-      <line x1="26" y1="20" x2="94" y2="20" class="w-rope"/>
-      <line x1="60" y1="20" x2="60" y2="31" class="w-rope"/>
-      <path d="M55 31 h10 l-1.5 8 h-7 z" class="w-bucket"/>
-      <!-- stone wall, with a cutaway showing the water inside -->
-      <path d="M20 46 H100 V${bottom - 2} Q100 ${bottom + 6} 92 ${bottom + 6} H28 Q20 ${bottom + 6} 20 ${bottom - 2} Z" class="w-stone"/>
-      <g clip-path="url(#wellIn)">
-        <rect x="30" y="${top}" width="60" height="${bottom - top}" class="w-inside"/>
-        <rect x="30" y="${waterY.toFixed(1)}" width="60" height="${(bottom - waterY + 2).toFixed(1)}" class="w-water"/>
-        <path d="M26 ${waterY.toFixed(1)} q8 -2 17 0 t17 0 t17 0 t17 0" class="w-ripple"/>
-        ${drops.join('')}
-      </g>
-      <path d="M20 58 h10 M20 70 h10 M25 64 v-6 M25 76 v-6 M90 58 h10 M90 70 h10 M95 64 v-6 M95 76 v-6" class="w-line"/>
-      <!-- round rim on top -->
-      <ellipse cx="60" cy="46" rx="42" ry="6" class="w-rim"/>
-      <ellipse cx="60" cy="46" rx="33" ry="3.2" class="w-dark"/>
-    </svg>
-    <div class="well-text">
-      <b>Your well</b>
-      <span>${small} ${small === 1 ? 'Sunday' : 'Sundays'} · ${big} ${big === 1 ? 'reflection or answer' : 'reflections & answers'}</span>
+  for (const n of notes) if ((n.body || '').trim() || (n.title || '').trim())
+    drops.push({ big: false, kind: 'Sunday notes', date: n.id, title: n.title || 'Untitled', text: previewLines(n)[0] || '', href: `#/note/${n.id}` });
+  for (const r of refls) if (r.text.trim())
+    drops.push({ big: true, kind: 'Reflection', date: r.date, title: `About ${fmtShort(r.noteId)}`, text: r.text.trim(), href: `#/note/${r.noteId}` });
+  for (const a of answers) if (a.status === 'answered')
+    drops.push({ big: true, kind: 'Answered question', date: a.answeredOn || a.noteId, title: a.question, text: a.answer || '', href: '#/questions' });
+  return drops.sort((a, b) => a.date.localeCompare(b.date));
+}
+
+// The well drawing. The water rises as drops are added and is always moving a little.
+// interactive = the big well page, where each drop can be tapped.
+function wellSvg(drops, { interactive = false, uidPrefix = 'w' } = {}) {
+  const small = drops.filter(d => !d.big).length, big = drops.length - small;
+  const level = Math.min(1, 0.22 + (small + big * 3) / 150);   // always a little water
+  const top = 54, bottom = 90;
+  const waterY = bottom - 7 - level * (bottom - top - 10);
+  let seed = 11;
+  const rnd = () => (seed = (seed * 9301 + 49297) % 233280) / 233280;
+  const shown = drops.slice(-(interactive ? 90 : 40));
+  const dots = shown.map((d, i) => {
+    const r = interactive ? (d.big ? 3.2 : 2.1) : (d.big ? 2.6 : 1.6);
+    const x = 34 + rnd() * 52, y = waterY + 4 + rnd() * Math.max(2, bottom - waterY - 9);
+    const delay = (rnd() * -6).toFixed(1);
+    return interactive
+      ? `<circle class="drop float ${d.big ? 'd-big' : 'd-small'}" data-d="${drops.length - shown.length + i}" cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${r}" stroke="transparent" stroke-width="5" style="animation-delay:${delay}s" tabindex="0" role="button" aria-label="${esc(d.kind)}, ${esc(fmtShort(d.date))}"/>`
+      : `<circle class="float ${d.big ? 'd-big' : 'd-small'}" cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${r}" style="animation-delay:${delay}s"/>`;
+  }).join('');
+  const wave = (y, cls) => `<path class="${cls}" d="M0 ${y} q7.5 -2.5 15 0 t15 0 t15 0 t15 0 t15 0 t15 0 t15 0 t15 0 V100 H0 Z"/>`;
+  const clip = `${uidPrefix}-in`;
+  return `<svg viewBox="8 0 104 100" aria-hidden="${interactive ? 'false' : 'true'}">
+    <defs><clipPath id="${clip}"><path d="M30 ${top} H90 V${bottom - 6} Q90 ${bottom} 84 ${bottom} H36 Q30 ${bottom} 30 ${bottom - 6} Z"/></clipPath></defs>
+    <path d="M16 24 L60 6 L104 24" class="w-roof"/>
+    <line x1="25" y1="21" x2="25" y2="48" class="w-post"/><line x1="95" y1="21" x2="95" y2="48" class="w-post"/>
+    <line x1="25" y1="22" x2="95" y2="22" class="w-rope"/>
+    <g class="bob"><line x1="60" y1="22" x2="60" y2="33" class="w-rope"/><path d="M55 33 h10 l-1.5 8 h-7 z" class="w-bucket"/></g>
+    <path d="M20 48 H100 V${bottom} Q100 ${bottom + 8} 92 ${bottom + 8} H28 Q20 ${bottom + 8} 20 ${bottom} Z" class="w-stone"/>
+    <path d="M20 62 h10 M20 76 h10 M25 69 v-7 M25 83 v-7 M90 62 h10 M90 76 h10 M95 69 v-7 M95 83 v-7" class="w-line"/>
+    <g clip-path="url(#${clip})" class="well-in">
+      <rect x="30" y="${top}" width="60" height="${bottom - top}" class="w-inside"/>
+      <g class="wave b">${wave((waterY - 1).toFixed(1), 'w-water2')}</g>
+      <g class="wave">${wave((waterY + 1).toFixed(1), 'w-water')}</g>
+      <g class="drops">${dots}</g>
+      <g class="ripples"></g>
+    </g>
+    <ellipse cx="60" cy="48" rx="42" ry="6" class="w-rim"/>
+    <ellipse cx="60" cy="48" rx="33" ry="3.2" class="w-dark"/>
+  </svg>`;
+}
+
+async function drawMiniWell(el) {
+  if (!el) return;
+  const drops = await wellDrops();
+  el.innerHTML = wellSvg(drops, { uidPrefix: 'mini' }) + `<span>${drops.length} ${drops.length === 1 ? 'drop' : 'drops'}</span>`;
+}
+
+// The well page: tap a drop to see what it is, tap the water to make a ripple.
+async function renderWell() {
+  const drops = await wellDrops();
+  const small = drops.filter(d => !d.big).length, big = drops.length - small;
+  app.innerHTML = `
+    <a class="back" href="#/">&#8249; Today</a>
+    <h1 class="page-title">Your well</h1>
+    <p class="sub">${small} ${small === 1 ? 'Sunday' : 'Sundays'} · ${big} ${big === 1 ? 'reflection or answer' : 'reflections and answers'}</p>
+    <div class="well-page">
+      <div class="well-stage" id="stage">${wellSvg(drops, { interactive: true, uidPrefix: 'big' })}</div>
+      <div class="well-legend"><span><i style="width:8px;height:8px"></i>a Sunday</span><span><i style="width:12px;height:12px"></i>a reflection or answer</span></div>
     </div>
-  </div>`;
+    <div class="drop-card" id="drop-card">
+      <p class="hint">${drops.length ? 'Tap a drop to see what it is.' : 'Your first Sunday of notes adds the first drop.'}</p>
+    </div>`;
+  const svg = app.querySelector('#stage svg');
+  const $card = app.querySelector('#drop-card');
+  const ripples = svg.querySelector('.ripples');
+  const ripple = (x, y) => {
+    const c = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+    c.setAttribute('cx', x); c.setAttribute('cy', y); c.setAttribute('r', 16); c.setAttribute('class', 'ripple');
+    ripples.append(c);
+    setTimeout(() => c.remove(), 1300);
+  };
+  const show = (i, el) => {
+    const d = drops[i];
+    svg.querySelectorAll('.drop.on').forEach(e => e.classList.remove('on'));
+    el.classList.add('on');
+    $card.innerHTML = `<a class="hcard" href="${d.href}">
+      <div class="sh-label">${esc(d.kind)}</div>
+      <p class="hc-title">${esc(d.title)}</p>
+      ${d.text ? `<p class="hc-line">${esc(d.text.length > 160 ? d.text.slice(0, 157) + '…' : d.text)}</p>` : ''}
+      <p class="hc-from">${esc(fmtShort(d.date))} · open</p>
+    </a>`;
+  };
+  svg.addEventListener('click', e => {
+    const pt = svg.createSVGPoint();
+    pt.x = e.clientX; pt.y = e.clientY;
+    const p = pt.matrixTransform(svg.getScreenCTM().inverse());
+    const drop = e.target.closest('.drop');
+    if (drop) show(+drop.dataset.d, drop);
+    if (p.x > 30 && p.x < 90 && p.y > 54) ripple(p.x.toFixed(1), p.y.toFixed(1));
+  });
+  svg.addEventListener('keydown', e => {
+    const drop = e.target.closest('.drop');
+    if (drop && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); show(+drop.dataset.d, drop); }
+  });
 }
 
 function reflectionCard(r, saved) {
@@ -532,13 +619,16 @@ function refFlag(r) {
 function renderView(text, refs, lines) {
   const seg = (s, o) => `<span data-o="${o}">${esc(s)}</span>`;
   let ri = 0;
+  // Each line is a row on lined paper: verses from that line sit in the left margin
+  // (Cornell style), and the line itself is on the right.
   return lines.map(ln => {
     const end = ln.start + ln.text.length;
-    let html = '', pos = ln.start;
+    let html = '', cue = '', pos = ln.start;
     while (ri < refs.length && refs[ri].start < end) {
       const r = refs[ri];
       if (r.start > pos) html += seg(text.slice(pos, r.start), pos);
       html += `<span class="ref${refFlag(r)}" data-i="${ri}" data-o="${r.start}" role="button" tabindex="0">${esc(r.raw)}</span>`;
+      cue += `<span class="ref${refFlag(r)}" data-i="${ri}" role="button" tabindex="-1">${esc(r.valid ? r.label : r.raw)}</span>`;
       pos = r.end;
       ri++;
     }
@@ -547,7 +637,8 @@ function renderView(text, refs, lines) {
     const mark = ln.autoThought
       ? `<button type="button" class="tmark${ln.thought ? '' : ' off'}" data-key="${esc(ln.key)}" aria-label="${ln.thought ? 'Unmark: not my own thought' : 'Mark as my own thought'}"></button>`
       : '';
-    return `<div class="ln${ln.thought ? ' thought' : ''}">${mark}${html}</div>`;
+    const kind = ln.question ? ' question' : ln.thought ? ' thought' : '';
+    return `<div class="ln${kind}"><div class="cue" data-o="${ln.start}" data-empty>${cue}</div><div class="txt">${mark}${html}</div></div>`;
   }).join('');
 }
 
@@ -835,7 +926,7 @@ async function renderThemes() {
   const { themes, members } = await themeIndex();
   app.innerHTML = `
     <h1 class="page-title">Themes</h1>
-    <p class="sub">These fill themselves in from the words in your notes. You can add or remove a theme on any note (Themes, under the verses).</p>
+    <p class="sub">These fill themselves in from the words in your notes. You can add or remove a theme on any note (the themes row under your notes).</p>
     <ul class="theme-list">${themes.map(t => {
       const n = members.get(t.id).length;
       return `<li><a href="#/theme/${encodeURIComponent(t.id)}"><b>${esc(t.name)}</b><span>${n} ${n === 1 ? 'Sunday' : 'Sundays'}</span></a></li>`;

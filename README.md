@@ -14,6 +14,7 @@ Plan: `Desktop\Bible Wiki App Plan.md`.
 - Step 7 (2026-12-14): on weekdays Today shows "This week's reflection" for last Sunday (opens a new reflection), "What you wrote 4 Sundays ago", and "This week last year" when there is one. On Sundays these sit at the bottom so the top is free for notes.
 - Step 8 (2026-12-14): Backup & export → Export to Obsidian. A zip (`export.js`, no library) of `Sermon Notes/YYYY-MM-DD.md`: frontmatter, title/speaker/date, #theme tags, notes with `[[Acts 1:8]]` links, My thoughts, Questions (checkbox + dated answer), Weekly reflection.
 - Step 9 (2026-12-14): the well on Today. A small drop for each Sunday with notes, a bigger drop for each reflection or answered question, and the water rises as it fills. Quiet, no pop-ups.
+- Restyle (2026-12-14): notebook look with Mildliner colors (pink, mint, sky, lime, lilac), lined paper, highlighter labels and outlined boxes. Note pages use a Cornell layout: verses in the left margin, notes on the right, then My thoughts and Questions boxes. The well sits next to the title and gently moves; tap it for the well page (`#/well`), where each drop can be tapped to open what it stands for and touching the water makes a ripple. Fonts are Avenir Next (already on iPhone) so it stays offline. Old styles are in `Desktop\bible-wiki-backups`.
 - Tabs are now Today · Notes · Thoughts · Questions · Themes. Backup, import and Obsidian export are linked at the bottom of Notes.
 
 ## Bible text
