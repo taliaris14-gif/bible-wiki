@@ -1,6 +1,6 @@
 // Offline support: keeps a copy of the app files on the phone.
 // Bump VERSION whenever app files change so phones pick up the update.
-const VERSION = 'bw-v7';
+const VERSION = 'bw-v10';
 const ASSETS = [
   './',
   'index.html',
@@ -13,6 +13,7 @@ const ASSETS = [
   'thoughts.js',
   'themes.js',
   'export.js',
+  'memorize.js',
   'books.js',
   'bsb.json',
   'manifest.webmanifest',
@@ -22,7 +23,11 @@ const ASSETS = [
 ];
 
 self.addEventListener('install', e => {
-  e.waitUntil(caches.open(VERSION).then(c => c.addAll(ASSETS)).then(() => self.skipWaiting()));
+  // cache: 'reload' skips the browser's short-term cache, so an update never
+  // saves an old copy of a file.
+  e.waitUntil(caches.open(VERSION)
+    .then(c => c.addAll(ASSETS.map(a => new Request(a, { cache: 'reload' }))))
+    .then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', e => {

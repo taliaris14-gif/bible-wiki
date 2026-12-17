@@ -4,7 +4,8 @@ import { findRefs, overlaps, youVersionUrl, bsbVerses } from './verses.js';
 import { analyze, findMaybes } from './checker.js';
 import { noteLines, answerId } from './thoughts.js';
 import { allThemes, autoThemes, noteThemes, themeLines, markHtml, searchRegexes, countHits } from './themes.js';
-import { makeZip, noteToMarkdown } from './export.js';
+import { makeZip, noteToMarkdown, journalToMarkdown } from './export.js';
+import { initVerses, renderVerses } from './memorize.js';
 
 const app = document.getElementById('app');
 
@@ -20,6 +21,28 @@ const fmtShort = id => parseId(id).toLocaleDateString('en-US', { month: 'short',
 const fmtDay = id => parseId(id).toLocaleDateString('en-US', { weekday: 'short' });
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2));
+
+/* ---------- Sunday notes and journal entries together ----------
+   Search, themes, questions and "seen before" look at both. A journal entry's id
+   there is 'j:YYYY-MM-DD' so it never mixes with the Sunday note of the same date. */
+
+const JP = 'j:';
+const isJ = id => String(id).startsWith(JP);
+const docDate = id => isJ(id) ? id.slice(JP.length) : id;
+const docHref = id => isJ(id) ? `#/journal/${docDate(id)}` : `#/note/${id}`;
+const journalBody = e => [e.verses || '', e.thoughts || ''].filter(s => s.trim()).join('\n');
+const kindTag = id => isJ(id) ? '<span class="kind j">Journal</span>' : '<span class="kind s">Sunday</span>';
+
+// Every Sunday note and journal entry, as { id, date, title, body, ... }.
+async function allDocs({ sundays = true, journal = true } = {}) {
+  const [notes, entries] = await Promise.all([sundays ? db.all('notes') : [], journal ? db.all('journal') : []]);
+  return [
+    ...notes.map(n => ({ ...n, date: n.id })),
+    ...entries.filter(e => journalBody(e).trim()).map(e => ({ ...e, id: JP + e.id, date: e.id, title: '', speaker: '', body: journalBody(e) })),
+  ];
+}
+// "Dec 16, 2026 · Living water" for a Sunday, "Dec 16, 2026 · Journal" for an entry.
+const docLabel = d => `${esc(fmtShort(d.date))}${isJ(d.id) ? '' : d.title ? ` · ${esc(d.title)}` : ''} ${kindTag(d.id)}`;
 
 function autosize(ta) {
   ta.style.height = 'auto';
@@ -64,12 +87,14 @@ async function recoverDrafts() {
   for (let i = localStorage.length - 1; i >= 0; i--) {
     const k = localStorage.key(i);
     if (!k || !k.startsWith('bw-draft:')) continue;
-    const id = k.slice(9);
-    const d = readDraft(id);
+    const key = k.slice(9);
+    const d = readDraft(key);
+    const store = isJ(key) ? 'journal' : 'notes';
+    const id = docDate(key);
     if (!d || !isDateId(id)) { localStorage.removeItem(k); continue; }
-    const cur = await db.get('notes', id);
+    const cur = await db.get(store, id);
     if (!cur || (d.updatedAt || 0) > (cur.updatedAt || 0)) {
-      await db.put('notes', { createdAt: d.updatedAt, ...cur, ...d, id });
+      await db.put(store, { createdAt: d.updatedAt, ...cur, ...d, id });
     }
     localStorage.removeItem(k);
   }
@@ -103,7 +128,9 @@ async function route() {
   if (view === 'questions') { setTab('questions'); return renderQuestions(); }
   if (view === 'themes') { setTab('themes'); return renderThemes(); }
   if (view === 'well') { setTab('today'); return renderWell(); }
+  if (view === 'journal') { setTab('journal'); return renderJournal(isDateId(arg) ? arg : todayId()); }
   if (view === 'theme') { setTab('themes'); return renderTheme(decodeURIComponent(arg || '')); }
+  if (view === 'verses') { setTab('verses'); return renderVerses(app); }
   const id = view === 'note' && isDateId(arg) ? arg : todayId();
   setTab(id === todayId() ? 'today' : 'notes');
   return renderNote(id, { reflect: extra === 'reflect' });
@@ -168,6 +195,7 @@ async function renderNote(id, opts = {}) {
       <button class="btn" id="add-ref" type="button">+ Add a reflection</button>
     </section>
     ${id === today && isSunday ? '<div id="home" class="home bottom"></div>' : ''}
+    <div id="claude"></div>
   `;
   if (id === today) drawHome(app.querySelector('#home'), today);
   drawMiniWell(app.querySelector('#well-mini'));
@@ -210,6 +238,7 @@ async function renderNote(id, opts = {}) {
       title: note.title, speaker: note.speaker, body: note.body,
       okRefs: note.okRefs || [], unmarked: note.unmarked || [],
       themes: note.themes || [], noThemes: note.noThemes || [],
+      beforeEdit: note.beforeEdit ?? null,
       updatedAt: note.updatedAt,
     });
     $status.textContent = 'Saving…';
@@ -384,10 +413,316 @@ async function renderNote(id, opts = {}) {
     $refs.append(card);
     card.querySelector('textarea').focus();
   });
+  // Copy for Claude, at the very bottom so the top of the page stays the same.
+  claudeRow(app.querySelector('#claude'), {
+    journal: false,
+    getParts: () => ({ body: $body.value }),
+    setParts: p => { $body.value = p.body; onInput(); saver.flush(); showView(); },
+    getBefore: () => note.beforeEdit || null,
+    setBefore: b => { note.beforeEdit = b; },
+  });
+
   // Coming from the "this week's reflection" prompt: open a new reflection right away.
   if (opts.reflect) {
     app.querySelector('#reflection').scrollIntoView({ block: 'start' });
     app.querySelector('#add-ref').click();
+  }
+}
+
+/* ---------- journal ---------- */
+
+// One lined box (Verses or Thoughts) with the same verse tags as Sunday notes:
+// plain typing while you write, tags once you leave it, tap a tag to read the verse.
+function editorBox(host, o) {
+  host.innerHTML = `<textarea class="notes short" placeholder="${esc(o.placeholder)}" autocapitalize="sentences"></textarea>
+    <div class="notes view" hidden></div>`;
+  const ta = host.querySelector('textarea'), view = host.querySelector('.view');
+  ta.value = o.value || '';
+  let refs = [], run = 0;
+  const actions = {
+    use(r, cand) {
+      const t = ta.value;
+      if (t.slice(r.start, r.end) !== r.raw) return;
+      ta.value = t.slice(0, r.start) + cand.label.replace(/–/g, '-') + t.slice(r.end);
+      o.onInput(); o.flush(); closeSheet(); show();
+    },
+    ignore(r) { o.okRefs.add(r.key); o.onInput(); o.flush(); closeSheet(); show(); },
+  };
+  // In the journal every line is yours, so lines aren't highlighted as thoughts;
+  // questions still get their mint highlight.
+  const lines = t => noteLines({ body: t }).map(l => ({ ...l, thought: false, autoThought: false }));
+  function show() {
+    refs = findRefs(ta.value);
+    refs.forEach(r => { r.ignored = o.okRefs.has(r.key); });
+    o.onShow();
+    if (!ta.value.trim()) { view.hidden = true; ta.hidden = false; requestAnimationFrame(() => autosize(ta)); return; }
+    view.innerHTML = renderView(ta.value, refs, lines(ta.value));
+    ta.hidden = true;
+    view.hidden = false;
+    maybes();
+  }
+  async function maybes() {
+    const mine = ++run, list = refs, text = ta.value;
+    if (!list.some(r => r.valid && r.v1 != null && !r.ignored)) return;
+    let flags;
+    try { flags = await findMaybes(text, list); } catch { return; }
+    if (mine !== run) return;
+    let changed = false;
+    list.forEach((r, i) => { if (flags[i] && !r.ignored) { r.maybe = true; changed = true; } });
+    if (changed && !view.hidden) view.innerHTML = renderView(text, list, lines(text));
+  }
+  function editAt(off) {
+    view.hidden = true; ta.hidden = false; autosize(ta);
+    ta.focus({ preventScroll: true });
+    ta.setSelectionRange(off, off);
+  }
+  ta.addEventListener('input', () => { autosize(ta); o.onInput(); });
+  ta.addEventListener('blur', () => { o.flush(); setTimeout(() => { if (document.activeElement !== ta) show(); }, 0); });
+  view.addEventListener('click', e => {
+    const tag = e.target.closest('.ref');
+    if (tag) { openVerse(refs[+tag.dataset.i], o.noteKey, ta.value, actions); return; }
+    editAt(offsetFromPoint(view, e.clientX, e.clientY, ta.value.length));
+  });
+  show();
+  return { get value() { return ta.value; }, set value(v) { ta.value = v; show(); }, focus: () => editAt(ta.value.length) };
+}
+
+async function renderJournal(id) {
+  const today = todayId();
+  let stored = await db.get('journal', id);
+  const entry = stored ? { ...stored } : { id, verses: '', thoughts: '' };
+  const all = (await db.all('journal')).filter(e => journalBody(e).trim()).sort((a, b) => b.id.localeCompare(a.id));
+  const keys = all.map(e => e.id).sort();
+  const prev = [...keys].reverse().find(k => k < id);
+  let next = keys.find(k => k > id);
+  if (!next && id < today) next = today;
+  const earlier = all.filter(e => e.id !== id).slice(0, 30);
+
+  app.innerHTML = `
+    <div class="meta-strip">
+      <a class="nav-arrow" ${prev ? `href="#/journal/${prev}"` : 'aria-disabled="true"'} aria-label="Previous entry">&#8249;</a>
+      <div class="cells">
+        <span class="j-cell">Journal</span><span>${fmtDay(id)}</span>
+        ${id === today ? '<span class="today-tag">Today</span>' : ''}
+        <h1>${esc(fmtShort(id))}</h1>
+      </div>
+      <a class="nav-arrow" ${next ? `href="#/journal/${next}"` : 'aria-disabled="true"'} aria-label="Next entry">&#8250;</a>
+    </div>
+    <header class="note-top j-top">
+      <div class="tfields">
+        <div class="title-in j-title">Journal</div>
+        <div class="speaker-in">${esc(fmtLong(id))}</div>
+      </div>
+    </header>
+    <div class="hl-head"><span class="hl sky">verses</span></div>
+    <div id="jv"></div>
+    <div class="hl-head"><span class="hl lilac">thoughts</span></div>
+    <div id="jt"></div>
+    <p class="status" id="status" aria-live="polite"></p>
+    <div id="sorted" class="sorted"></div>
+    <div id="theme-row" class="theme-row"></div>
+    <div id="claude"></div>
+    <h2 class="section">Earlier entries</h2>
+    <label class="goto">Open a date <input type="date" id="goto" value="${id}"></label>
+    ${earlier.length ? `<ul class="note-list">${earlier.map(e => `<li><a href="#/journal/${e.id}">
+        <div class="li-date">${esc(fmtShort(e.id))}</div>
+        <div class="li-title">${esc(fmtDay(e.id))}${e.id === today ? ' · Today' : ''}</div>
+        <div class="li-snippet">${esc(journalBody(e).replace(/\s+/g, ' ').trim().slice(0, 110))}</div>
+      </a></li>`).join('')}</ul>` : '<p class="sub">Your past entries show up here.</p>'}
+  `;
+  app.querySelector('#goto').addEventListener('change', e => {
+    if (isDateId(e.target.value)) location.hash = '#/journal/' + e.target.value;
+  });
+
+  const $status = app.querySelector('#status');
+  const ok = new Set(entry.okRefs || []);
+  const saver = makeSaver(async () => {
+    const snap = { ...entry };
+    const empty = !(snap.verses || '').trim() && !(snap.thoughts || '').trim();
+    try {
+      if (empty) {
+        if (stored) await db.del('journal', id);
+        stored = null;
+      } else {
+        if (!snap.createdAt) snap.createdAt = entry.createdAt = Date.now();
+        await db.put('journal', snap);
+        stored = snap;
+      }
+      clearDraft(JP + id, snap.updatedAt);
+      if (!saver.isPending) $status.textContent = empty ? '' : 'Saved on this phone';
+    } catch (err) {
+      console.error(err);
+      $status.textContent = 'Could not save to the app yet. Your text is kept in a safety copy.';
+    }
+  });
+  let V = null, T = null;
+  const onInput = () => {
+    if (V) entry.verses = V.value;
+    if (T) entry.thoughts = T.value;
+    entry.okRefs = [...ok];
+    entry.updatedAt = Date.now();
+    writeDraft(JP + id, { verses: entry.verses, thoughts: entry.thoughts, okRefs: entry.okRefs, beforeEdit: entry.beforeEdit ?? null, updatedAt: entry.updatedAt });
+    $status.textContent = 'Saving…';
+    saver.touch();
+  };
+  const flush = () => saver.flush();
+
+  // Questions from this entry, and its themes (from your words, same as Sundays).
+  const $sorted = app.querySelector('#sorted'), $themes = app.querySelector('#theme-row');
+  let themesP = getThemes();
+  async function drawExtras() {
+    const body = journalBody(entry);
+    const qs = noteLines({ body }).filter(l => l.question && l.text.trim());
+    $sorted.innerHTML = qs.length ? `<div class="obox q"><a class="bt" href="#/questions">QUESTIONS <span>&#8250;</span></a>
+      <ul>${qs.map(l => `<li>${esc(l.text.trim())}</li>`).join('')}</ul></div>` : '';
+    const list = noteThemes({ title: '', body }, await themesP);
+    $themes.innerHTML = list.length ? `<div class="sh-label">themes</div>`
+      + list.map((t, i) => `<a class="chip theme c${i % 5}" href="#/theme/${encodeURIComponent(t.id)}">${esc(t.name)}</a>`).join('') : '';
+  }
+  const box = (sel, value, placeholder) => editorBox(app.querySelector(sel), {
+    value, placeholder, okRefs: ok, noteKey: JP + id, onInput, flush, onShow: () => { if (V && T) drawExtras(); },
+  });
+  V = box('#jv', entry.verses, 'Verses you read today…');
+  T = box('#jt', entry.thoughts, 'What you’re thinking…');
+  drawExtras();
+
+  claudeRow(app.querySelector('#claude'), {
+    journal: true,
+    getParts: () => ({ verses: V.value, thoughts: T.value }),
+    setParts: p => { V.value = p.verses; T.value = p.thoughts; onInput(); flush(); drawExtras(); },
+    getBefore: () => entry.beforeEdit || null,
+    setBefore: b => { entry.beforeEdit = b; },
+  });
+}
+
+/* ---------- Copy for Claude ----------
+   Free: nothing is sent anywhere by the app. It copies your text with these
+   instructions, you paste it into Claude yourself, then paste the reply back here. */
+
+const CLAUDE_PROMPT = "Fix grammar and spelling only. Keep my words, my voice and my ideas. Don't add new ideas or make it sound academic. No em dashes. Never start a sentence with 'But.' Avoid run-on sentences; use periods instead. Keep verse references but fix their formatting (e.g. Isiah 12;2 -> Isaiah 12:2). Send back only the edited text.";
+const CLAUDE_LABELS = 'Keep the VERSES: and THOUGHTS: labels exactly where they are.';
+
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return true; }
+  catch {
+    const ta = Object.assign(document.createElement('textarea'), { value: text, readOnly: true });
+    ta.style.cssText = 'position:fixed;top:0;opacity:0';
+    document.body.append(ta);
+    ta.select(); ta.setSelectionRange(0, text.length);
+    let done = false;
+    try { done = document.execCommand('copy'); } catch {}
+    ta.remove();
+    return done;
+  }
+}
+
+// Word-by-word before/after: removed words struck out, new words highlighted.
+function wordDiff(a, b) {
+  const A = a.match(/\s+|\S+/g) || [], B = b.match(/\s+|\S+/g) || [];
+  const n = A.length, m = B.length;
+  if (n * m > 4e6) return { before: esc(a), after: esc(b) };
+  const L = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--)
+    L[i][j] = A[i] === B[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+  const w = (t, tag) => /^\s+$/.test(t) ? esc(t) : `<${tag}>${esc(t)}</${tag}>`;
+  let i = 0, j = 0, before = '', after = '';
+  while (i < n && j < m) {
+    if (A[i] === B[j]) { before += esc(A[i]); after += esc(B[j]); i++; j++; }
+    else if (L[i + 1][j] >= L[i][j + 1]) before += w(A[i++], 'del');
+    else after += w(B[j++], 'ins');
+  }
+  while (i < n) before += w(A[i++], 'del');
+  while (j < m) after += w(B[j++], 'ins');
+  return { before, after };
+}
+
+// The Copy for Claude / Paste edited version / Undo row, for a Sunday note or a journal entry.
+function claudeRow(el, o) {
+  const toText = p => o.journal ? `VERSES:\n${p.verses.trim()}\n\nTHOUGHTS:\n${p.thoughts.trim()}` : p.body.trim();
+  const fromText = t => {
+    t = t.replace(/^\s*```[a-z]*\n?/i, '').replace(/\n?```\s*$/, '').trim();
+    if (!o.journal) return { body: t };
+    const m = t.match(/VERSES:[ \t]*\n?([\s\S]*?)\n?[ \t]*THOUGHTS:[ \t]*\n?([\s\S]*)$/i);
+    return m ? { verses: m[1].trim(), thoughts: m[2].trim() } : null;
+  };
+  const draw = () => {
+    const b = o.getBefore();
+    el.innerHTML = `<div class="claude-row">
+      <div class="sh-label">edit with claude</div>
+      <div class="claude-btns">
+        <button class="btn small" type="button" data-copy>Copy for Claude</button>
+        <button class="btn small" type="button" data-paste>Paste edited version</button>
+      </div>
+      ${b ? `<button class="link-btn muted" type="button" data-undo>Undo the edit from ${esc(fmtShort(b.on))}</button>` : ''}
+      <p class="msg" data-msg aria-live="polite"></p>
+    </div>`;
+  };
+  draw();
+  el.addEventListener('click', async e => {
+    const $msg = () => el.querySelector('[data-msg]');
+    if (e.target.closest('[data-copy]')) {
+      const text = toText(o.getParts());
+      if (!text.replace(/VERSES:|THOUGHTS:/g, '').trim()) { $msg().textContent = 'Write something first.'; return; }
+      const done = await copyText(`${CLAUDE_PROMPT}${o.journal ? ' ' + CLAUDE_LABELS : ''}\n\n${text}`);
+      $msg().textContent = done ? 'Copied. Paste it into Claude, then copy what it sends back.' : 'Copy didn’t work here. Try again.';
+    }
+    if (e.target.closest('[data-undo]')) {
+      const b = o.getBefore();
+      if (!b || !confirm('Put back your original words from before the edit?')) return;
+      o.setBefore(null);
+      o.setParts(b.parts);
+      draw();
+      $msg().textContent = 'Original put back.';
+    }
+    if (e.target.closest('[data-paste]')) openPaste();
+  });
+
+  function openPaste() {
+    const body = showSheet('Paste edited version', `
+      <p class="sub">Paste what Claude sent back. Nothing changes until you tap Accept.</p>
+      <textarea class="niv-in" rows="7" data-in placeholder="Paste Claude’s reply here"></textarea>
+      <div class="row">
+        ${navigator.clipboard?.readText ? '<button class="btn" type="button" data-clip>Paste from clipboard</button>' : ''}
+        <button class="btn primary" type="button" data-cmp>Compare</button>
+      </div>
+      <p class="msg" data-err></p>
+      <div data-diff></div>`);
+    const $in = body.querySelector('[data-in]'), $err = body.querySelector('[data-err]'), $diff = body.querySelector('[data-diff]');
+    body.querySelector('[data-clip]')?.addEventListener('click', async () => {
+      try { $in.value = await navigator.clipboard.readText(); compare(); }
+      catch { $err.textContent = 'Press and hold in the box, then tap Paste.'; }
+    });
+    body.querySelector('[data-cmp]').addEventListener('click', compare);
+    function compare() {
+      $err.textContent = '';
+      if (!$in.value.trim()) { $err.textContent = 'Paste Claude’s reply first.'; return; }
+      const next = fromText($in.value);
+      if (!next) { $err.textContent = 'I couldn’t find the VERSES: and THOUGHTS: labels. Ask Claude to keep them, then paste again.'; return; }
+      const cur = o.getParts();
+      const parts = o.journal ? [['Verses', 'verses'], ['Thoughts', 'thoughts']] : [['Notes', 'body']];
+      const same = parts.every(([, k]) => cur[k].trim() === next[k].trim());
+      $diff.innerHTML = same ? '<p class="sub">No changes. Claude sent back the same words.</p>' : `
+        ${parts.map(([label, k]) => {
+          const d = wordDiff(cur[k].trim(), next[k].trim());
+          return `<div class="diff">
+            <div class="sh-label">${label}: before</div><div class="diff-box before">${d.before || '<em>empty</em>'}</div>
+            <div class="sh-label">${label}: after</div><div class="diff-box after">${d.after || '<em>empty</em>'}</div>
+          </div>`;
+        }).join('')}
+        <div class="row">
+          <button class="btn" type="button" data-keep>Keep original</button>
+          <button class="btn primary" type="button" data-accept>Accept</button>
+        </div>`;
+      $diff.querySelector('[data-keep]')?.addEventListener('click', closeSheet);
+      $diff.querySelector('[data-accept]')?.addEventListener('click', () => {
+        o.setBefore({ parts: cur, on: todayId() });
+        o.setParts(next);
+        closeSheet();
+        draw();
+        el.querySelector('[data-msg]').textContent = 'Edit saved. You can undo it here.';
+      });
+      $diff.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
   }
 }
 
@@ -479,7 +814,7 @@ async function wellDrops() {
     drops.push({ big: false, kind: 'Sunday notes', date: n.id, title: n.title || 'Untitled', text: previewLines(n)[0] || '', href: `#/note/${n.id}` });
   for (const r of refls) if (r.text.trim())
     drops.push({ big: true, kind: 'Reflection', date: r.date, title: `About ${fmtShort(r.noteId)}`, text: r.text.trim(), href: `#/note/${r.noteId}` });
-  for (const a of answers) if (a.status === 'answered')
+  for (const a of answers) if (a.status === 'answered' && !isJ(a.noteId))   // the well is church-only
     drops.push({ big: true, kind: 'Answered question', date: a.answeredOn || a.noteId, title: a.question, text: a.answer || '', href: '#/questions' });
   return drops.sort((a, b) => a.date.localeCompare(b.date));
 }
@@ -722,22 +1057,22 @@ async function openVerse(ref, noteId, text = '', actions = null) {
     drawNiv(back.querySelector('[data-niv]'), ref, false);
   }
 
-  // Seen before: other Sundays with a reference that shares a verse with this one.
+  // Seen before: other Sundays and journal entries with a reference that shares a verse with this one.
   const $seen = back.querySelector('[data-seen]');
   const hits = [];
-  for (const n of await db.all('notes')) {
+  for (const n of await allDocs()) {
     if (n.id === noteId) continue;
     const r = findRefs(n.body || '').find(x => ref.valid ? x.valid && overlaps(x, ref) : x.key === ref.key);
     if (r) hits.push({ n, r });
   }
-  hits.sort((a, b) => a.n.id.localeCompare(b.n.id));
+  hits.sort((a, b) => a.n.date.localeCompare(b.n.date) || (isJ(a.n.id) ? 1 : -1));
   if (sheetEl !== back) return;
-  const md = id => parseId(id).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+  const md = d => parseId(d.date).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) + (isJ(d.id) ? ' (journal)' : '');
   $seen.innerHTML = hits.length ? `
-    <p class="seen-sum">${esc(ref.label)} · seen ${hits.length}x: ${hits.map(h => esc(md(h.n.id))).join(', ')}</p>
+    <p class="seen-sum">${esc(ref.label)} · seen ${hits.length}x: ${hits.map(h => esc(md(h.n))).join(', ')}</p>
     <ul class="seen-list">${hits.map(h => `
-      <li><a href="#/note/${h.n.id}">
-        <div class="li-date">${esc(fmtShort(h.n.id))}${h.n.title ? ' · ' + esc(h.n.title) : ''}</div>
+      <li><a href="${docHref(h.n.id)}">
+        <div class="li-date">${docLabel(h.n)}</div>
         <div class="ctx">${lineAround(h.n.body, h.r)}</div>
       </a></li>`).join('')}
     </ul>` : '<p class="sub">This is the first time it shows up in your notes.</p>';
@@ -857,9 +1192,14 @@ let searchQ = '';
 // Searches notes (title, speaker, every line), reflections, and questions + answers.
 // Typing a verse ("Acts 1:8") finds every Sunday with that verse, however it was typed.
 async function searchHtml(q) {
-  const [notes, refls, answers] = await Promise.all([db.all('notes'), db.all('reflections'), db.all('answers')]);
-  notes.sort((a, b) => b.id.localeCompare(a.id));
-  const noteLink = (id, title) => `<a class="tg-head" href="#/note/${id}">${esc(fmtShort(id))}${title ? ` · ${esc(title)}` : ''}</a>`;
+  const [notes, refls, answers] = await Promise.all([allDocs(), db.all('reflections'), db.all('answers')]);
+  notes.sort((a, b) => b.date.localeCompare(a.date) || (isJ(a.id) ? 1 : -1));
+  const noteLink = n => `<a class="tg-head" href="${docHref(n.id)}">${docLabel(n)}</a>`;
+  // "2 Sundays, 1 journal entry"
+  const countDocs = list => {
+    const j = list.filter(x => isJ(x.n.id)).length, s = list.length - j;
+    return [s ? `${s} ${s === 1 ? 'Sunday' : 'Sundays'}` : '', j ? `${j} journal ${j === 1 ? 'entry' : 'entries'}` : ''].filter(Boolean);
+  };
 
   const verse = findRefs(q).filter(r => r.valid);
   if (verse.length && q.trim().length <= verse[0].raw.length + 3) {
@@ -869,8 +1209,8 @@ async function searchHtml(q) {
       const rs = findRefs(body).filter(r => r.valid && verse.some(v => overlaps(v, r)));
       if (rs.length) hits.push({ n, lines: [...new Set(rs.map(r => lineAround(body, r)))] });
     }
-    return `<p class="sub">${esc(verse[0].label)} · ${hits.length} ${hits.length === 1 ? 'Sunday' : 'Sundays'}</p>`
-      + (hits.length ? hits.map(h => `<section class="tgroup">${noteLink(h.n.id, h.n.title)}
+    return `<p class="sub">${esc(verse[0].label)} · ${countDocs(hits).join(', ') || '0 Sundays'}</p>`
+      + (hits.length ? hits.map(h => `<section class="tgroup">${noteLink(h.n)}
           <ul class="rlist">${h.lines.map(l => `<li class="ctx">${l}</li>`).join('')}</ul></section>`).join('')
         : '<p class="empty">Not in your notes yet.</p>');
   }
@@ -892,31 +1232,30 @@ async function searchHtml(q) {
 
   const total = sundays.length + rHits.length + aHits.length;
   if (!total) return `<p class="empty">Nothing found for “${esc(q.trim())}”.</p>`;
-  const bits = [];
-  if (sundays.length) bits.push(`${sundays.length} ${sundays.length === 1 ? 'Sunday' : 'Sundays'}`);
+  const bits = countDocs(sundays);
   if (rHits.length) bits.push(`${rHits.length} ${rHits.length === 1 ? 'reflection' : 'reflections'}`);
   if (aHits.length) bits.push(`${aHits.length} ${aHits.length === 1 ? 'answer' : 'answers'}`);
   const byNote = new Map(notes.map(n => [n.id, n]));
 
   return `<p class="sub">“${esc(q.trim())}” · ${bits.join(', ')}</p>
-    ${sundays.map(s => `<section class="tgroup">${noteLink(s.n.id, s.n.title)}
+    ${sundays.map(s => `<section class="tgroup">${noteLink(s.n)}
       ${s.n.speaker && any(s.n.speaker) ? `<p class="r-meta">Speaker: ${mark(s.n.speaker)}</p>` : ''}
       ${s.n.title && any(s.n.title) && !s.lines.length ? `<p class="r-meta">Title: ${mark(s.n.title)}</p>` : ''}
-      <ul class="rlist">${s.lines.slice(0, 5).map(l => `<li class="${l.thought ? 'is-thought' : ''}"><a href="#/note/${s.n.id}">${mark(l.text.trim())}</a></li>`).join('')}
+      <ul class="rlist">${s.lines.slice(0, 5).map(l => `<li class="${l.thought && !isJ(s.n.id) ? 'is-thought' : ''}"><a href="${docHref(s.n.id)}">${mark(l.text.trim())}</a></li>`).join('')}
       ${s.lines.length > 5 ? `<li class="more">+ ${s.lines.length - 5} more lines</li>` : ''}</ul>
     </section>`).join('')}
     ${rHits.length ? `<h2 class="section">Reflections</h2>${rHits.map(r => `<section class="tgroup">
       <a class="tg-head" href="#/note/${r.noteId}">Written ${esc(fmtShort(r.date))} · about ${esc(mdLabel(r.noteId))}${byNote.get(r.noteId)?.title ? ` · ${esc(byNote.get(r.noteId).title)}` : ''}</a>
       <p class="r-text">${mark(r.text)}</p></section>`).join('')}` : ''}
     ${aHits.length ? `<h2 class="section">Questions &amp; answers</h2>${aHits.map(a => `<section class="tgroup">
-      <a class="tg-head" href="#/questions">Asked ${esc(fmtShort(a.noteId))}${a.answeredOn ? ` · answered ${esc(fmtShort(a.answeredOn))}` : ''}</a>
+      <a class="tg-head" href="#/questions">Asked ${esc(fmtShort(docDate(a.noteId)))}${a.answeredOn ? ` · answered ${esc(fmtShort(a.answeredOn))}` : ''} ${kindTag(a.noteId)}</a>
       <p class="r-q">${mark(a.question)}</p>${a.answer ? `<p class="r-text">${mark(a.answer)}</p>` : ''}</section>`).join('')}` : ''}`;
 }
 
 /* ---------- themes ---------- */
 
 async function themeIndex() {
-  const [themes, notes] = await Promise.all([getThemes(), db.all('notes')]);
+  const [themes, notes] = await Promise.all([getThemes(), allDocs()]);
   const members = new Map(themes.map(t => [t.id, []]));
   for (const n of notes) for (const t of noteThemes(n, themes)) members.get(t.id)?.push(n);
   return { themes, notes, members };
@@ -928,8 +1267,8 @@ async function renderThemes() {
     <h1 class="page-title">Themes</h1>
     <p class="sub">These fill themselves in from the words in your notes. You can add or remove a theme on any note (the themes row under your notes).</p>
     <ul class="theme-list">${themes.map(t => {
-      const n = members.get(t.id).length;
-      return `<li><a href="#/theme/${encodeURIComponent(t.id)}"><b>${esc(t.name)}</b><span>${n} ${n === 1 ? 'Sunday' : 'Sundays'}</span></a></li>`;
+      const m = members.get(t.id), j = m.filter(d => isJ(d.id)).length, n = m.length - j;
+      return `<li><a href="#/theme/${encodeURIComponent(t.id)}"><b>${esc(t.name)}</b><span>${n} ${n === 1 ? 'Sunday' : 'Sundays'}${j ? ` · ${j} journal` : ''}</span></a></li>`;
     }).join('')}</ul>
     <h2 class="section">New theme</h2>
     <p class="sub">Name it with the word you'd write in your notes (like “grace” or “fear”). Notes that use it join on their own.</p>
@@ -952,33 +1291,36 @@ async function renderTheme(tid) {
   const { themes, members } = await themeIndex();
   const t = themes.find(x => x.id === tid);
   if (!t) { app.innerHTML = '<a class="back" href="#/themes">&#8249; Themes</a><p class="empty">That theme isn’t here anymore.</p>'; return; }
-  const notes = members.get(t.id).sort((a, b) => b.id.localeCompare(a.id));
+  const notes = members.get(t.id).sort((a, b) => b.date.localeCompare(a.date) || (isJ(a.id) ? 1 : -1));
   const [refls, answers] = await Promise.all([db.all('reflections'), db.all('answers')]);
   const ids = new Set(notes.map(n => n.id));
   const rHits = refls.filter(r => r.text.trim() && (countHits(t.re, r.text) || ids.has(r.noteId))).sort((a, b) => b.date.localeCompare(a.date));
   const aHits = answers.filter(a => a.status !== 'hidden' && countHits(t.re, `${a.question}\n${a.answer}`));
   const mark = s => markHtml(s, [t.re], esc);
-  const thoughts = notes.reduce((s, n) => s + noteLines(n).filter(l => l.thought).length, 0);
+  const sundays = notes.filter(n => !isJ(n.id));
+  const nJ = notes.length - sundays.length;
+  const thoughts = sundays.reduce((s, n) => s + noteLines(n).filter(l => l.thought).length, 0);
 
   app.innerHTML = `
     <a class="back" href="#/themes">&#8249; Themes</a>
     <h1 class="page-title">${esc(t.name)}</h1>
-    <p class="sub">${notes.length} ${notes.length === 1 ? 'Sunday' : 'Sundays'} · ${thoughts} ${thoughts === 1 ? 'thought' : 'thoughts'} · ${rHits.length} ${rHits.length === 1 ? 'reflection' : 'reflections'}</p>
+    <p class="sub">${sundays.length} ${sundays.length === 1 ? 'Sunday' : 'Sundays'}${nJ ? ` · ${nJ} journal ${nJ === 1 ? 'entry' : 'entries'}` : ''} · ${thoughts} ${thoughts === 1 ? 'thought' : 'thoughts'} · ${rHits.length} ${rHits.length === 1 ? 'reflection' : 'reflections'}</p>
     ${notes.length ? notes.map(n => {
+      const j = isJ(n.id);
       const lines = noteLines(n).filter(l => countHits(t.re, l.text));
-      const extra = noteLines(n).filter(l => l.thought && !countHits(t.re, l.text));
+      const extra = j ? [] : noteLines(n).filter(l => l.thought && !countHits(t.re, l.text));
       const shown = lines.length ? lines : noteLines(n).filter(l => l.text.trim()).slice(0, 2);
       return `<section class="tgroup">
-        <a class="tg-head" href="#/note/${n.id}">${esc(fmtShort(n.id))}${n.title ? ` · ${esc(n.title)}` : ''}${!lines.length ? ' · added by you' : ''}</a>
-        <ul class="rlist">${shown.map(l => `<li class="${l.thought ? 'is-thought' : ''}"><a href="#/note/${n.id}">${mark(l.text.trim())}</a></li>`).join('')}
-        ${extra.map(l => `<li class="is-thought"><a href="#/note/${n.id}">${esc(l.text.trim())}</a></li>`).join('')}</ul>
+        <a class="tg-head" href="${docHref(n.id)}">${docLabel(n)}${!lines.length ? ' · added by you' : ''}</a>
+        <ul class="rlist">${shown.map(l => `<li class="${l.thought && !j ? 'is-thought' : ''}"><a href="${docHref(n.id)}">${mark(l.text.trim())}</a></li>`).join('')}
+        ${extra.map(l => `<li class="is-thought"><a href="${docHref(n.id)}">${esc(l.text.trim())}</a></li>`).join('')}</ul>
       </section>`;
-    }).join('') : '<p class="empty">No Sundays in this theme yet.</p>'}
+    }).join('') : '<p class="empty">Nothing in this theme yet.</p>'}
     ${rHits.length ? `<h2 class="section">Reflections</h2>${rHits.map(r => `<section class="tgroup">
       <a class="tg-head" href="#/note/${r.noteId}">Written ${esc(fmtShort(r.date))} · about ${esc(mdLabel(r.noteId))}</a>
       <p class="r-text">${mark(r.text)}</p></section>`).join('')}` : ''}
     ${aHits.length ? `<h2 class="section">Questions &amp; answers</h2>${aHits.map(a => `<section class="tgroup">
-      <a class="tg-head" href="#/questions">Asked ${esc(fmtShort(a.noteId))}</a>
+      <a class="tg-head" href="#/questions">Asked ${esc(fmtShort(docDate(a.noteId)))} ${kindTag(a.noteId)}</a>
       <p class="r-q">${mark(a.question)}</p>${a.answer ? `<p class="r-text">${mark(a.answer)}</p>` : ''}</section>`).join('')}` : ''}
     ${t.custom ? '<button class="link-btn muted" type="button" id="del-theme">Delete this theme</button>' : ''}
   `;
@@ -1017,7 +1359,8 @@ async function renderThoughts() {
 let qFilter = 'open';
 
 async function renderQuestions() {
-  const notes = (await db.all('notes')).sort((a, b) => b.id.localeCompare(a.id));
+  // Sunday notes and journal entries both (a journal entry's id is 'j:YYYY-MM-DD').
+  const notes = (await allDocs()).sort((a, b) => b.date.localeCompare(a.date));
   const byId = new Map(notes.map(n => [n.id, n]));
   const recs = new Map((await db.all('answers')).map(r => [r.id, r]));
   const items = [];
@@ -1055,7 +1398,7 @@ async function renderQuestions() {
     if (seen.has(r.id) || (!r.answer && r.status !== 'answered')) continue;
     items.push({ id: r.id, noteId: r.noteId, note: byId.get(r.noteId), text: r.question, rec: r, orphan: true });
   }
-  items.sort((a, b) => b.noteId.localeCompare(a.noteId));
+  items.sort((a, b) => docDate(b.noteId).localeCompare(docDate(a.noteId)) || (isJ(a.noteId) ? 1 : -1));
   const status = it => it.rec?.status || 'open';
   const count = s => items.filter(it => status(it) === s).length;
   const shown = items.filter(it => qFilter === 'all' ? status(it) !== 'hidden' : status(it) === qFilter);
@@ -1064,7 +1407,7 @@ async function renderQuestions() {
 
   app.innerHTML = `
     <h1 class="page-title">Questions</h1>
-    <p class="sub">Every line with a question mark. Each one stays in its sermon note too.</p>
+    <p class="sub">Every line with a question mark, from Sunday notes and your journal. Each one stays where you wrote it too.</p>
     <div class="segs">
       ${tab('open', 'Open', count('open'))}${tab('answered', 'Answered', count('answered'))}${tab('all', 'All', items.length - nHidden)}
     </div>
@@ -1078,7 +1421,7 @@ async function renderQuestions() {
     const st = status(it);
     return `<li class="qitem${st === 'answered' ? ' done' : ''}" data-id="${esc(it.id)}">
       <div class="q-text">${esc(it.text)}</div>
-      <a class="q-from" href="#/note/${it.noteId}">Asked ${esc(fmtShort(it.noteId))}${it.note?.title ? ` · ${esc(it.note.title)}` : ''}${it.orphan ? ' · since changed in the note' : ''}</a>
+      <a class="q-from" href="${docHref(it.noteId)}">${isJ(it.noteId) ? 'From your journal' : 'Asked'} ${esc(fmtShort(docDate(it.noteId)))}${it.note?.title ? ` · ${esc(it.note.title)}` : ''}${it.orphan ? ` · since changed in the ${isJ(it.noteId) ? 'entry' : 'note'}` : ''} ${kindTag(it.noteId)}</a>
       <div class="q-ans">
         ${r?.answer ? `
           <div class="ans-date">Thought about ${esc(fmtShort(r.answeredOn))}</div>
@@ -1266,10 +1609,12 @@ async function saveFile(file) {
 }
 
 async function renderBackup() {
-  const [nNotes, nRefs, last, persisted] = await Promise.all([
+  const [nNotes, nRefs, last, persisted, nJournal] = await Promise.all([
     db.count('notes'), db.count('reflections'), db.get('settings', 'lastBackup'),
     navigator.storage?.persisted ? navigator.storage.persisted() : Promise.resolve(null),
+    db.count('journal'),
   ]);
+  const nMem = await db.count('memorize');
 
   app.innerHTML = `
     <a class="back" href="#/notes">&#8249; All notes</a>
@@ -1279,6 +1624,8 @@ async function renderBackup() {
     <div class="card">
       <div class="stat"><b>${nNotes}</b> ${nNotes === 1 ? 'note' : 'notes'}</div>
       <div class="stat"><b>${nRefs}</b> ${nRefs === 1 ? 'reflection' : 'reflections'}</div>
+      <div class="stat"><b>${nJournal}</b> journal ${nJournal === 1 ? 'entry' : 'entries'}</div>
+      <div class="stat"><b>${nMem}</b> ${nMem === 1 ? 'verse' : 'verses'} memorizing</div>
       <div class="last">Last backup: ${last ? esc(new Date(last.at).toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' })) : 'never'}</div>
     </div>
     <button class="btn primary wide" id="export" type="button">Back up everything</button>
@@ -1290,7 +1637,7 @@ async function renderBackup() {
     <p class="msg" id="msg" aria-live="polite"></p>
 
     <h2 class="section">Send to Obsidian</h2>
-    <p class="sub">One Markdown file per Sunday, named by date, all in one zip. Verses become [[links]], themes become #tags, and your thoughts, questions and reflections get their own sections. Unzip it and drop the “Sermon Notes” folder into your vault.</p>
+    <p class="sub">One Markdown file per Sunday, named by date, all in one zip. Verses become [[links]], themes become #tags, and your thoughts, questions and reflections get their own sections. Journal entries go in their own “Journal” folder. Unzip it and drop both folders into your vault.</p>
     <button class="btn wide" id="obsidian" type="button">Export to Obsidian</button>
     <p class="msg" id="obs-msg" aria-live="polite"></p>
 
@@ -1333,10 +1680,27 @@ async function renderBackup() {
           fmt: fmtShort,
         }),
       }));
+      const nSun = files.length;
+      for (const e of await db.all('journal')) {
+        const body = journalBody(e);
+        if (!body.trim()) continue;
+        files.push({
+          name: `Journal/${e.id}.md`,
+          text: journalToMarkdown(e, {
+            themes: noteThemes({ title: '', body }, themes),
+            lines: noteLines({ body }),
+            refsIn: findRefs,
+            answers: ans,
+            answerIdOf: l => answerId(JP + e.id, l.key),
+            fmt: fmtShort,
+          }),
+        });
+      }
       if (!files.length) { $m.textContent = 'No notes to export yet.'; return; }
+      const nJ = files.length - nSun;
       const name = `bible-wiki-obsidian-${todayId()}.zip`;
       const saved = await saveFile(new File([makeZip(files)], name, { type: 'application/zip' }));
-      if (saved) $m.textContent = `Saved ${files.length} ${files.length === 1 ? 'Sunday' : 'Sundays'}: ${name}`;
+      if (saved) $m.textContent = `Saved ${nSun} ${nSun === 1 ? 'Sunday' : 'Sundays'}${nJ ? ` and ${nJ} journal ${nJ === 1 ? 'entry' : 'entries'}` : ''}: ${name}`;
     } catch (err) {
       console.error(err);
       $m.textContent = 'Export failed: ' + err.message;
@@ -1374,9 +1738,30 @@ async function renderBackup() {
 /* ---------- start ---------- */
 
 if ('serviceWorker' in navigator) {
-  navigator.serviceWorker.register('sw.js').catch(console.error);
+  const hadOld = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.register('sw.js').then(reg => {
+    // A Home Screen app on iPhone often resumes instead of reloading, so look
+    // for an update each time you come back to it.
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') reg.update().catch(() => {});
+    });
+  }).catch(console.error);
+  // When an update is ready, save everything and reload once so you see it,
+  // but never in the middle of typing: then it waits until you next open the app.
+  let pending = false;
+  const reloadNow = () => flushAll().then(() => location.reload());
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadOld || pending) return;
+    pending = true;
+    if (document.body.classList.contains('typing') || sheetEl) {
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') reloadNow();
+      }, { once: true });
+    } else reloadNow();
+  });
 }
 navigator.storage?.persist?.().catch(() => {});
 
+initVerses({ db, esc, uid, todayId, addDays, fmtShort, autosize, makeSaver, showSheet, closeSheet, allDocs, docHref, docLabel, findRefs, overlaps });
 addEventListener('hashchange', route);
 recoverDrafts().catch(console.error).finally(route);

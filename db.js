@@ -2,14 +2,16 @@
 // All stores use "id" as the key so backup/import can treat them the same way.
 
 const DB_NAME = 'bible-wiki';
-const DB_VERSION = 1;
+const DB_VERSION = 3;   // 2 adds the journal, 3 adds memorize (existing data is untouched)
 
 // notes:       one per date, id = 'YYYY-MM-DD'
 // reflections: weekly reflections, own date, linked by noteId
 // answers:     answers to questions (used later, step 5)
 // verses:      pasted NIV text per verse (used later, step 3)
 // settings:    small app values (last backup date, etc.)
-export const STORES = ['notes', 'reflections', 'answers', 'verses', 'settings'];
+// journal:     any-day journal, one per date, id = 'YYYY-MM-DD', with verses + thoughts
+// memorize:    Verses tab, verses being memorized (studying / up next / known)
+export const STORES = ['notes', 'reflections', 'answers', 'verses', 'settings', 'journal', 'memorize'];
 
 let dbPromise = null;
 
@@ -28,7 +30,11 @@ function openDB() {
         }
       }
     };
-    req.onsuccess = () => resolve(req.result);
+    req.onsuccess = () => {
+      // If a newer version of the app needs to upgrade storage, let it.
+      req.result.onversionchange = () => { req.result.close(); dbPromise = null; };
+      resolve(req.result);
+    };
     req.onerror = () => { dbPromise = null; reject(req.error); };
   });
   return dbPromise;
