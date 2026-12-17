@@ -107,3 +107,23 @@ export function noteToMarkdown(n, { themes, lines, refsIn, reflections, answers,
   }
   return out.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd() + '\n';
 }
+
+// A journal entry, in the same format: Journal/2026-12-16.md
+// e: { id, verses, thoughts } · lines: noteLines of its whole text · answerIdOf(line)
+export function journalToMarkdown(e, { themes, lines, refsIn, answers, answerIdOf, fmt }) {
+  const tags = ['journal', ...themes.map(themeTag)];
+  const out = ['---', `date: ${e.id}`, `tags: [${tags.join(', ')}]`, '---', ''];
+  out.push(`# Journal: ${fmt(e.id)}`);
+  if (themes.length) out.push(`**Themes:** ${themes.map(t => '#' + themeTag(t)).join(' ')}`);
+  if ((e.verses || '').trim()) out.push('', '## Verses', '', linkVerses(e.verses.trim(), refsIn));
+  if ((e.thoughts || '').trim()) out.push('', '## Thoughts', '', linkVerses(e.thoughts.trim(), refsIn));
+  const qs = lines.filter(l => l.question).map(l => ({ l, a: answers.get(answerIdOf(l)) })).filter(x => x.a?.status !== 'hidden');
+  if (qs.length) {
+    out.push('', '## Questions', '');
+    for (const { l, a } of qs) {
+      out.push(`- [${a?.status === 'answered' ? 'x' : ' '}] ${linkVerses(l.text.trim(), refsIn)}`);
+      if (a?.answer) out.push(`    - Answer (${fmt(a.answeredOn)}): ${linkVerses(a.answer, refsIn).replace(/\n/g, ' ')}`);
+    }
+  }
+  return out.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd() + '\n';
+}

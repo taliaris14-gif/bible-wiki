@@ -1,6 +1,6 @@
 // Offline support: keeps a copy of the app files on the phone.
 // Bump VERSION whenever app files change so phones pick up the update.
-const VERSION = 'bw-v10';
+const VERSION = 'bw-v11';
 const ASSETS = [
   './',
   'index.html',
